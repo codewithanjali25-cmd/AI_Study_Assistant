@@ -1,3 +1,5 @@
 streamlit
 pymupdf
 tiktoken
+sentence-transformers
+faiss-cpu

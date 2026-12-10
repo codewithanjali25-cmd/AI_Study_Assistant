@@ -1,9 +1,20 @@
 
 import streamlit as st
-import fitz
+import pymupdf as fitz
 import re
 import tiktoken
 import json
+
+from embeddings import (
+    load_embedding_model,
+    generate_embeddings
+)
+
+from vector_store import (
+    create_vector_index,
+    search_similar_chunks
+)
+
 
 # ==========================================
 # 1. APPLICATION CONFIGURATION
@@ -16,33 +27,57 @@ st.set_page_config(
 )
 
 st.title("📚 AI Study Assistant")
-st.caption("Upload, process, search and prepare documents for AI.")
+st.caption(
+    "Upload, process, search and prepare documents for AI."
+)
 
 
 # ==========================================
-# 2. TEXT CLEANING
+# 2. LOAD EMBEDDING MODEL
+# ==========================================
+
+@st.cache_resource
+def get_embedding_model():
+    """
+    Load the embedding model only once.
+    Streamlit reuses the loaded model across reruns.
+    """
+    return load_embedding_model()
+
+
+# ==========================================
+# 3. TEXT CLEANING
 # ==========================================
 
 def clean_text(text):
     """Clean extracted PDF text."""
 
-    text = re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "", text)
+    # Join words split by hyphens at line endings.
+    text = re.sub(
+        r"(?<=\w)-\s*\n\s*(?=\w)",
+        "",
+        text
+    )
 
+    # Normalize line endings.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
+    # Remove unnecessary spaces and tabs.
     text = re.sub(r"[ \t]+", " ", text)
 
+    # Reduce excessive blank lines.
     text = re.sub(r"\n{3,}", "\n\n", text)
 
     return text.strip()
 
 
 # ==========================================
-# 3. PDF TEXT EXTRACTION
+# 4. PDF TEXT EXTRACTION
 # ==========================================
 
 @st.cache_data(show_spinner=False)
 def extract_pdf_text(pdf_bytes):
+    """Extract and clean text from every PDF page."""
 
     pdf_document = fitz.open(
         stream=pdf_bytes,
@@ -56,7 +91,10 @@ def extract_pdf_text(pdf_bytes):
 
             page = pdf_document.load_page(page_number)
 
-            raw_text = page.get_text("text", sort=True)
+            raw_text = page.get_text(
+                "text",
+                sort=True
+            )
 
             cleaned_text = clean_text(raw_text)
 
@@ -72,7 +110,7 @@ def extract_pdf_text(pdf_bytes):
 
 
 # ==========================================
-# 4. DOCUMENT STATISTICS
+# 5. DOCUMENT STATISTICS
 # ==========================================
 
 def calculate_statistics(pages):
@@ -90,7 +128,7 @@ def calculate_statistics(pages):
 
 
 # ==========================================
-# 5. TOKEN-BASED CHUNKING ENGINE
+# 6. TOKEN-BASED CHUNKING ENGINE
 # ==========================================
 
 def create_chunks(
@@ -107,12 +145,10 @@ def create_chunks(
             "Overlap must be non-negative and smaller than chunk size."
         )
 
-    # Load tokenizer
     encoding = tiktoken.get_encoding("cl100k_base")
 
     chunks = []
 
-    # Process each PDF page
     for page in pages:
 
         text = page["text"]
@@ -120,34 +156,28 @@ def create_chunks(
         if not text:
             continue
 
-        # Convert text into tokens
         tokens = encoding.encode(text)
 
         start = 0
 
         while start < len(tokens):
 
-            end = min(start + chunk_size, len(tokens))
+            end = min(
+                start + chunk_size,
+                len(tokens)
+            )
 
-            # Extract a token window
             chunk_tokens = tokens[start:end]
 
-            # Convert tokens back into readable text
             chunk_text = encoding.decode(chunk_tokens)
 
             chunks.append({
-
                 "chunk_id": len(chunks) + 1,
-
                 "page_number": page["page_number"],
-
                 "text": chunk_text,
-
                 "token_count": len(chunk_tokens)
-
             })
 
-            # Move forward while retaining overlap
             if end == len(tokens):
                 break
 
@@ -157,7 +187,31 @@ def create_chunks(
 
 
 # ==========================================
-# 6. PDF UPLOAD
+# 7. CACHED EMBEDDING GENERATION
+# ==========================================
+
+@st.cache_data(show_spinner=False)
+def create_document_embeddings(texts):
+    """
+    Generate embeddings and cache them.
+    Repeated Streamlit reruns won't need to
+    recalculate embeddings for unchanged text.
+    """
+
+    model = get_embedding_model()
+
+    embeddings = model.encode(
+        texts,
+        show_progress_bar=False,
+        convert_to_numpy=True,
+        normalize_embeddings=True
+    )
+
+    return embeddings
+
+
+# ==========================================
+# 8. PDF UPLOAD
 # ==========================================
 
 uploaded_file = st.file_uploader(
@@ -167,7 +221,7 @@ uploaded_file = st.file_uploader(
 
 
 # ==========================================
-# 7. DOCUMENT PROCESSING
+# 9. DOCUMENT PROCESSING
 # ==========================================
 
 if uploaded_file is not None:
@@ -178,30 +232,58 @@ if uploaded_file is not None:
 
         with st.spinner("Processing your PDF..."):
 
+            # Extract PDF text.
             pages = extract_pdf_text(pdf_bytes)
 
+            # Calculate document statistics.
             stats = calculate_statistics(pages)
 
+            # Divide extracted text into chunks.
             chunks = create_chunks(
                 pages,
                 chunk_size=1000,
                 chunk_overlap=50
             )
 
+        if not any(chunk["text"].strip() for chunk in chunks):
+            st.warning(
+                "No extractable text was found in this PDF. "
+                "It may be a scanned document requiring OCR."
+            )
+            st.stop()
+
         st.success("Document processed successfully!")
 
-        # Document statistics
+        # ==================================
+        # 10. DOCUMENT STATISTICS
+        # ==================================
+
         col1, col2, col3, col4 = st.columns(4)
 
-        col1.metric("Pages", stats["total_pages"])
+        col1.metric(
+            "Pages",
+            stats["total_pages"]
+        )
 
-        col2.metric("Words", f"{stats['total_words']:,}")
+        col2.metric(
+            "Words",
+            f"{stats['total_words']:,}"
+        )
 
-        col3.metric("Characters", f"{stats['total_characters']:,}")
+        col3.metric(
+            "Characters",
+            f"{stats['total_characters']:,}"
+        )
 
-        col4.metric("Total Chunks", len(chunks))
+        col4.metric(
+            "Total Chunks",
+            len(chunks)
+        )
 
-        # Download extracted text
+        # ==================================
+        # 11. DOWNLOAD EXTRACTED TEXT
+        # ==================================
+
         st.download_button(
             "Download Extracted Text",
             data=stats["full_text"],
@@ -210,7 +292,7 @@ if uploaded_file is not None:
         )
 
         # ==================================
-        # 8. CHUNK VISUALIZATION
+        # 12. CHUNK VISUALIZATION
         # ==================================
 
         st.divider()
@@ -218,8 +300,8 @@ if uploaded_file is not None:
         st.subheader("Document Chunks")
 
         st.write(
-            "Your document has been divided into smaller "
-            "token-based pieces."
+            "Your document has been divided into "
+            "smaller token-based pieces."
         )
 
         for chunk in chunks:
@@ -233,7 +315,7 @@ if uploaded_file is not None:
                 st.write(chunk["text"])
 
         # ==================================
-        # 9. DOWNLOAD CHUNKS
+        # 13. DOWNLOAD CHUNKS
         # ==================================
 
         chunks_json = json.dumps(
@@ -250,7 +332,7 @@ if uploaded_file is not None:
         )
 
         # ==================================
-        # 10. ORIGINAL PAGE CONTENT
+        # 14. ORIGINAL PAGE CONTENT
         # ==================================
 
         st.divider()
@@ -267,9 +349,132 @@ if uploaded_file is not None:
                     page["text"] or "No extractable text found."
                 )
 
+        # ==================================
+        # 15. GENERATE DOCUMENT EMBEDDINGS
+        # ==================================
+
+        st.divider()
+
+        st.subheader("Document Embeddings")
+
+        with st.spinner(
+            "Generating embeddings for document chunks..."
+        ):
+
+            # Extract text from each chunk.
+            chunk_texts = [
+                chunk["text"]
+                for chunk in chunks
+            ]
+
+            # Convert chunks into numerical vectors.
+            embeddings = create_document_embeddings(
+                chunk_texts
+            )
+
+        st.success("Embeddings generated successfully!")
+
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Embedded Chunks",
+            embeddings.shape[0]
+        )
+
+        col2.metric(
+            "Vector Dimensions",
+            embeddings.shape[1]
+        )
+
+        # ==================================
+        # 16. CREATE FAISS VECTOR INDEX
+        # ==================================
+
+        with st.spinner("Creating FAISS vector index..."):
+
+            index = create_vector_index(embeddings)
+
+        st.success("FAISS vector index created successfully!")
+
+        st.write(
+            f"Total vectors stored in FAISS: {index.ntotal}"
+        )
+
+        # ==================================
+        # 17. SEMANTIC SEARCH INTERFACE
+        # ==================================
+
+        st.divider()
+
+        st.header("🔎 Ask Questions About Your PDF")
+
+        st.write(
+            "Ask a question and the application will "
+            "retrieve the most relevant sections from your document."
+        )
+
+        query = st.text_input(
+            "Enter your question",
+            placeholder="What is the main topic of this document?"
+        )
+
+        top_k = st.slider(
+            "Number of relevant chunks to retrieve",
+            min_value=1,
+            max_value=min(10, len(chunks)),
+            value=min(3, len(chunks))
+        )
+
+        if st.button(
+            "Search Document",
+            type="primary"
+        ):
+
+            if query.strip():
+
+                with st.spinner("Searching document..."):
+
+                    model = get_embedding_model()
+
+                    results = search_similar_chunks(
+                        query=query,
+                        model=model,
+                        index=index,
+                        chunks=chunks,
+                        top_k=top_k
+                    )
+
+                st.subheader("Relevant Document Sections")
+
+                for rank, result in enumerate(
+                    results,
+                    start=1
+                ):
+
+                    chunk = result["chunk"]
+
+                    with st.expander(
+                        f"Result {rank} | "
+                        f"Chunk {chunk['chunk_id']} | "
+                        f"Page {chunk['page_number']} | "
+                        f"Similarity: "
+                        f"{result['similarity_score']:.4f}",
+                        expanded=(rank == 1)
+                    ):
+
+                        st.write(chunk["text"])
+
+            else:
+
+                st.warning(
+                    "Please enter a question before searching."
+                )
+
     except Exception as error:
 
-        st.error(f"Processing failed: {error}")
+        st.error(
+            f"Processing failed: {error}"
+        )
 
 else:
 
