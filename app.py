@@ -5,15 +5,16 @@ import re
 import tiktoken
 import json
 
-from embeddings import (
-    load_embedding_model,
-    generate_embeddings
-)
+from embeddings import load_embedding_model
+
 
 from vector_store import (
     create_vector_index,
     search_similar_chunks
 )
+
+from llm import generate_answer
+from hybrid_search import hybrid_search
 
 
 # ==========================================
@@ -27,8 +28,10 @@ st.set_page_config(
 )
 
 st.title("📚 AI Study Assistant")
+
 st.caption(
-    "Upload, process, search and prepare documents for AI."
+    "Upload your PDF, explore its contents, "
+    "and ask questions using AI-powered RAG."
 )
 
 
@@ -110,6 +113,23 @@ def extract_pdf_text(pdf_bytes):
 
 
 # ==========================================
+# CACHED FAISS VECTOR INDEX
+# ==========================================
+
+@st.cache_resource(show_spinner=False)
+def get_vector_index(embeddings):
+    """
+    Create and cache the FAISS index.
+
+    Streamlit reuses the existing index when
+    the same embeddings are provided again.
+    """
+    index = create_vector_index(embeddings)
+
+    return index
+
+
+# ==========================================
 # 5. DOCUMENT STATISTICS
 # ==========================================
 
@@ -133,16 +153,22 @@ def calculate_statistics(pages):
 
 def create_chunks(
     pages,
-    chunk_size=1000,
-    chunk_overlap=50
+    document_name,
+    chunk_size=500,
+    chunk_overlap=100
 ):
+    """
+    Divide PDF text into smaller token-based chunks.
+    Each chunk retains its original PDF page number.
+    """
 
     if chunk_size <= 0:
         raise ValueError("Chunk size must be positive.")
 
     if chunk_overlap < 0 or chunk_overlap >= chunk_size:
         raise ValueError(
-            "Overlap must be non-negative and smaller than chunk size."
+            "Overlap must be non-negative "
+            "and smaller than chunk size."
         )
 
     encoding = tiktoken.get_encoding("cl100k_base")
@@ -173,6 +199,7 @@ def create_chunks(
 
             chunks.append({
                 "chunk_id": len(chunks) + 1,
+                "document_name": document_name,
                 "page_number": page["page_number"],
                 "text": chunk_text,
                 "token_count": len(chunk_tokens)
@@ -193,9 +220,9 @@ def create_chunks(
 @st.cache_data(show_spinner=False)
 def create_document_embeddings(texts):
     """
-    Generate embeddings and cache them.
-    Repeated Streamlit reruns won't need to
-    recalculate embeddings for unchanged text.
+    Generate embeddings for document chunks.
+    Cache results to avoid recalculating embeddings
+    during repeated Streamlit reruns.
     """
 
     model = get_embedding_model()
@@ -238,18 +265,22 @@ if uploaded_file is not None:
             # Calculate document statistics.
             stats = calculate_statistics(pages)
 
-            # Divide extracted text into chunks.
+            # Divide text into chunks.
             chunks = create_chunks(
-                pages,
-                chunk_size=1000,
-                chunk_overlap=50
+                pages = pages,
+                document_name= uploaded_file.name,
+                chunk_size=500,
+                chunk_overlap=100
             )
 
+        # Check whether the PDF contains extractable text.
         if not any(chunk["text"].strip() for chunk in chunks):
+
             st.warning(
                 "No extractable text was found in this PDF. "
                 "It may be a scanned document requiring OCR."
             )
+
             st.stop()
 
         st.success("Document processed successfully!")
@@ -258,20 +289,24 @@ if uploaded_file is not None:
         # 10. DOCUMENT STATISTICS
         # ==================================
 
+        st.divider()
+
+        st.subheader("📊 Document Statistics")
+
         col1, col2, col3, col4 = st.columns(4)
 
         col1.metric(
-            "Pages",
+            "Total Pages",
             stats["total_pages"]
         )
 
         col2.metric(
-            "Words",
+            "Total Words",
             f"{stats['total_words']:,}"
         )
 
         col3.metric(
-            "Characters",
+            "Total Characters",
             f"{stats['total_characters']:,}"
         )
 
@@ -285,7 +320,7 @@ if uploaded_file is not None:
         # ==================================
 
         st.download_button(
-            "Download Extracted Text",
+            "📥 Download Extracted Text",
             data=stats["full_text"],
             file_name="extracted_text.txt",
             mime="text/plain"
@@ -297,10 +332,10 @@ if uploaded_file is not None:
 
         st.divider()
 
-        st.subheader("Document Chunks")
+        st.subheader("📄 Document Chunks")
 
         st.write(
-            "Your document has been divided into "
+            "Your PDF has been divided into "
             "smaller token-based pieces."
         )
 
@@ -325,7 +360,7 @@ if uploaded_file is not None:
         )
 
         st.download_button(
-            "Download Document Chunks",
+            "📥 Download Document Chunks",
             data=chunks_json,
             file_name="document_chunks.json",
             mime="application/json"
@@ -337,7 +372,7 @@ if uploaded_file is not None:
 
         st.divider()
 
-        st.subheader("Original PDF Pages")
+        st.subheader("📖 Original PDF Pages")
 
         for page in pages:
 
@@ -355,19 +390,17 @@ if uploaded_file is not None:
 
         st.divider()
 
-        st.subheader("Document Embeddings")
+        st.subheader("🧠 Document Embeddings")
 
         with st.spinner(
             "Generating embeddings for document chunks..."
         ):
 
-            # Extract text from each chunk.
             chunk_texts = [
                 chunk["text"]
                 for chunk in chunks
             ]
 
-            # Convert chunks into numerical vectors.
             embeddings = create_document_embeddings(
                 chunk_texts
             )
@@ -390,34 +423,41 @@ if uploaded_file is not None:
         # 16. CREATE FAISS VECTOR INDEX
         # ==================================
 
-        with st.spinner("Creating FAISS vector index..."):
+        with st.spinner(
+            "Creating or loading FAISS vector index..."
+        ):
 
-            index = create_vector_index(embeddings)
+            index = get_vector_index(embeddings)
 
-        st.success("FAISS vector index created successfully!")
+        st.success(
+            "FAISS vector index is ready!"
+        )
 
         st.write(
             f"Total vectors stored in FAISS: {index.ntotal}"
         )
 
         # ==================================
-        # 17. SEMANTIC SEARCH INTERFACE
+        # 17. RAG QUESTION-ANSWERING INTERFACE
         # ==================================
 
         st.divider()
 
-        st.header("🔎 Ask Questions About Your PDF")
+        st.header("🤖 Ask Your AI Study Assistant")
 
         st.write(
-            "Ask a question and the application will "
-            "retrieve the most relevant sections from your document."
+            "Ask questions about your uploaded PDF. "
+            "The application retrieves relevant passages "
+            "and uses Groq to generate answers."
         )
 
+        # User question.
         query = st.text_input(
             "Enter your question",
             placeholder="What is the main topic of this document?"
         )
 
+        # Number of chunks to retrieve.
         top_k = st.slider(
             "Number of relevant chunks to retrieve",
             min_value=1,
@@ -425,57 +465,192 @@ if uploaded_file is not None:
             value=min(3, len(chunks))
         )
 
+        # Minimum similarity score for accepting retrieved chunks.
+        similarity_threshold = st.slider(
+            "Minimum similarity score",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.35,
+            step=0.05,
+            help=(
+                "Only chunks with a similarity score at or above "
+                "this value will be used to answer your question."
+            )
+        )
+
+        st.caption(
+            "A higher threshold is stricter. If no passages are "
+            "retrieved, try lowering the threshold or rephrasing "
+            "your question."
+        )
+
+        # Generate answer button.
         if st.button(
-            "Search Document",
+            "✨ Generate Answer",
             type="primary"
         ):
 
-            if query.strip():
+            if not query.strip():
 
-                with st.spinner("Searching document..."):
-
-                    model = get_embedding_model()
-
-                    results = search_similar_chunks(
-                        query=query,
-                        model=model,
-                        index=index,
-                        chunks=chunks,
-                        top_k=top_k
-                    )
-
-                st.subheader("Relevant Document Sections")
-
-                for rank, result in enumerate(
-                    results,
-                    start=1
-                ):
-
-                    chunk = result["chunk"]
-
-                    with st.expander(
-                        f"Result {rank} | "
-                        f"Chunk {chunk['chunk_id']} | "
-                        f"Page {chunk['page_number']} | "
-                        f"Similarity: "
-                        f"{result['similarity_score']:.4f}",
-                        expanded=(rank == 1)
-                    ):
-
-                        st.write(chunk["text"])
+                st.warning(
+                    "Please enter a question."
+                )
 
             else:
 
-                st.warning(
-                    "Please enter a question before searching."
-                )
+                try:
+
+                    # STEP 1 and 2: Retrieve relevant chunks.
+                    with st.spinner("Searching your PDF..."):
+
+                        model = get_embedding_model()
+
+                        retrieved_chunks = hybrid_search(
+                            query=query,
+                            model=model,
+                            index=index,
+                            chunks=chunks,
+                            top_k=top_k,
+                            candidate_k=max(top_k * 3, 10),
+                            similarity_threshold=similarity_threshold,
+                            alpha=0.5
+                        )
+
+                    # Do not call the LLM when retrieval finds no matches.
+                    if not retrieved_chunks:
+
+                        st.warning(
+                            "I couldn't find sufficiently relevant "
+                            "information in your PDF. Try rephrasing "
+                            "your question or lowering the similarity "
+                            "threshold."
+                        )
+
+                    else:
+
+                        # STEP 3: Generate answer using Groq.
+                        with st.spinner("Generating your answer with Groq..."):
+
+                            rag_result = generate_answer(
+                                question=query,
+                                retrieved_chunks=retrieved_chunks
+                            )
+
+                        # ==================================
+                        # DISPLAY AI-GENERATED ANSWER
+                        # ==================================
+
+                        st.divider()
+                        st.subheader("💡 AI-Generated Answer")
+                        st.markdown(rag_result["answer"])
+
+                        # ==================================
+                        # DISPLAY SOURCE REFERENCES
+                        # ==================================
+
+                        st.subheader("📚 Source References")
+
+                        sources = rag_result.get("sources", [])
+
+                        if sources:
+                            st.write(
+                                "Information was retrieved from these PDF pages:"
+                            )
+
+                            source_labels = [
+                                f"Page {page}" for page in sources
+                            ]
+
+                            st.write(" | ".join(source_labels))
+
+                        else:
+                            st.info("No source pages were identified.")
+
+                        # ==================================
+                        # DISPLAY RETRIEVED CHUNKS
+                        # ==================================
+
+                        with st.expander(
+                            "🔍 View Retrieved Document Passages"
+                        ):
+
+                            for rank, result in enumerate(
+                                retrieved_chunks,
+                                start=1
+                            ):
+
+                                chunk = result["chunk"]
+
+                                st.markdown(
+                                    f"**Retrieved Passage {rank}**"
+                                )
+
+                                st.write(f"Document: {chunk['document_name']}")
+
+                                st.write(
+                                    f"Chunk ID: {chunk['chunk_id']}"
+                                )
+
+                                st.write(
+                                    f"PDF Page: {chunk['page_number']}"
+                                )
+
+                                st.write(
+                                    f"Hybrid Score: {result['hybrid_score']:.6f}"
+                                )
+
+                                if result["similarity_score"] is not None:
+                                    st.write(
+                                        f"FAISS Similarity: "
+                                        f"{result['similarity_score']:.4f}"
+                                    )
+                                else:
+                                    st.write("FAISS Similarity: Not retrieved")
+
+                                st.write(
+                                              f"BM25 Score: {result['bm25_score']:.4f}"
+                                        )         
+
+                                
+                                st.write(
+                                    f"FAISS Rank: {result['vector_rank']}"
+                                )
+
+                                st.write(
+                                    f"BM25 Rank: {result['bm25_rank']}"
+                                ) 
+                                st.write(chunk["text"])
+                                st.divider()
+
+                except Exception as error:
+
+                    st.error(
+                        f"Answer generation failed: {error}"
+                    )
 
     except Exception as error:
 
         st.error(
-            f"Processing failed: {error}"
+            f"Document processing failed: {error}"
         )
 
 else:
 
-    st.info("Upload a PDF to get started.")
+    st.info(
+        "👆 Upload a PDF document to get started."
+    )
+
+    st.markdown(
+        """
+        ### What you can do with this application
+
+        - Upload and process PDF documents.
+        - Extract and clean PDF text.
+        - Divide documents into smaller chunks.
+        - Generate numerical embeddings.
+        - Store vectors using FAISS.
+        - Search documents using semantic similarity.
+        - Ask questions and generate answers using Groq.
+        - View the source pages used for answers.
+        """
+    )

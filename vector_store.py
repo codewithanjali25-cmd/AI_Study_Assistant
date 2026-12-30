@@ -31,11 +31,21 @@ def search_similar_chunks(
     model,
     index,
     chunks,
-    top_k=3
+    top_k=3,
+    similarity_threshold=0.35,
+    candidate_k=10
 ):
     """
-    Find the most relevant document chunks for a query.
+    Retrieve relevant document chunks using FAISS.
+
+    Only chunks with a similarity score greater than
+    or equal to the threshold are returned.
     """
+    if top_k <= 0:
+        raise ValueError("top_k must be positive.")
+
+    if candidate_k <= 0:
+        raise ValueError("candidate_k must be positive.")
 
     # Convert the question into an embedding.
     query_embedding = model.encode(
@@ -44,8 +54,9 @@ def search_similar_chunks(
         normalize_embeddings=True
     )
 
-    query_embedding = query_embedding.astype(
-        np.float32
+    query_embedding = np.asarray(
+        query_embedding,
+        dtype=np.float32
     )
 
     # Search the FAISS index.
@@ -66,9 +77,19 @@ def search_similar_chunks(
         if idx == -1:
             continue
 
+        similarity_score = float(score)
+
+        # Reject weakly related chunks.
+        if similarity_score < similarity_threshold:
+            continue
+
         results.append({
             "chunk": chunks[int(idx)],
-            "similarity_score": float(score)
+            "similarity_score": similarity_score
         })
+
+        #Stop after collecting enough accepted chunks
+        if len(results) >= top_k:
+            break
 
     return results
